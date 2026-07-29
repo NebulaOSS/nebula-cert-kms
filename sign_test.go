@@ -21,6 +21,7 @@ func Test_signHelp(t *testing.T) {
 	assert.Equal(
 		t,
 		"Usage of "+os.Args[0]+" sign <flags>: create and sign a certificate\n"+
+			"  Pass \"-\" to any path flag to read from stdin or write to stdout.\n"+
 			"  -arn string\n"+
 			"    \tAWS ARN\n"+
 			"  -assume-role string\n"+
