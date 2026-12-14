@@ -39,7 +39,7 @@ const maxRawMessageSize = 4096
 
 // BasicEd25519Signer builds a Curve_CURVE25519 CASigner from a basic AWS config.
 func BasicEd25519Signer(config AWSConfig, arn string) (*CASigner, error) {
-	client, err := newKMSClient(config)
+	client, err := NewKMSClient(config)
 	if err != nil {
 		return nil, err
 	}

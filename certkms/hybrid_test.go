@@ -2,117 +2,31 @@ package certkms
 
 import (
 	"context"
-	"crypto"
-	"crypto/ecdsa"
 	"crypto/ed25519"
-	"crypto/elliptic"
-	"crypto/mldsa"
-	"crypto/rand"
-	"crypto/x509"
-	"fmt"
 	"net/netip"
 	"testing"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/service/kms"
 	"github.com/aws/aws-sdk-go-v2/service/kms/types"
+	"github.com/nebulaoss/nebula-cert-kms/certkms/kmstest"
 	"github.com/slackhq/nebula/cert"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// fakeKMS is a KMSClient holding its keys in memory, checking requests the way KMS does.
-type fakeKMS struct {
-	keys map[string]crypto.Signer
-}
-
-func keySpec(k crypto.Signer) types.KeySpec {
-	switch k := k.(type) {
-	case *mldsa.PrivateKey:
-		switch k.PublicKey().Parameters() {
-		case mldsa.MLDSA65():
-			return types.KeySpecMlDsa65
-		case mldsa.MLDSA87():
-			return types.KeySpecMlDsa87
-		}
-	case ed25519.PrivateKey:
-		return types.KeySpecEccNistEdwards25519
-	case *ecdsa.PrivateKey:
-		switch k.Curve {
-		case elliptic.P256():
-			return types.KeySpecEccNistP256
-		case elliptic.P384():
-			return types.KeySpecEccNistP384
-		}
+func newFakeKMS(t *testing.T) *kmstest.Client {
+	client := kmstest.New()
+	for arn, spec := range map[string]types.KeySpec{
+		"mldsa65": types.KeySpecMlDsa65,
+		"mldsa87": types.KeySpecMlDsa87,
+		"ed25519": types.KeySpecEccNistEdwards25519,
+		"p384":    types.KeySpecEccNistP384,
+		"p256":    types.KeySpecEccNistP256,
+	} {
+		_, err := client.GenerateKey(arn, spec)
+		require.NoError(t, err)
 	}
-	panic(fmt.Sprintf("unsupported key %T", k))
-}
-
-func (f *fakeKMS) GetPublicKey(_ context.Context, in *kms.GetPublicKeyInput, _ ...func(*kms.Options)) (*kms.GetPublicKeyOutput, error) {
-	k, ok := f.keys[*in.KeyId]
-	if !ok {
-		return nil, fmt.Errorf("no key %s", *in.KeyId)
-	}
-	der, err := x509.MarshalPKIXPublicKey(k.Public())
-	if err != nil {
-		return nil, err
-	}
-	return &kms.GetPublicKeyOutput{
-		KeyId:     in.KeyId,
-		KeySpec:   keySpec(k),
-		KeyUsage:  types.KeyUsageTypeSignVerify,
-		PublicKey: der,
-	}, nil
-}
-
-func (f *fakeKMS) Sign(_ context.Context, in *kms.SignInput, _ ...func(*kms.Options)) (*kms.SignOutput, error) {
-	k, ok := f.keys[*in.KeyId]
-	if !ok {
-		return nil, fmt.Errorf("no key %s", *in.KeyId)
-	}
-	var sig []byte
-	var err error
-	switch k := k.(type) {
-	case *mldsa.PrivateKey:
-		if in.SigningAlgorithm != types.SigningAlgorithmSpecMlDsaShake256 || in.MessageType != types.MessageTypeExternalMu {
-			return nil, fmt.Errorf("unexpected ML-DSA request %s %s", in.SigningAlgorithm, in.MessageType)
-		}
-		sig, err = k.Sign(nil, in.Message, crypto.MLDSAMu)
-	case ed25519.PrivateKey:
-		if in.SigningAlgorithm != types.SigningAlgorithmSpecEd25519Sha512 || in.MessageType != types.MessageTypeRaw {
-			return nil, fmt.Errorf("unexpected Ed25519 request %s %s", in.SigningAlgorithm, in.MessageType)
-		}
-		sig = ed25519.Sign(k, in.Message)
-	case *ecdsa.PrivateKey:
-		if in.SigningAlgorithm != types.SigningAlgorithmSpecEcdsaSha384 || in.MessageType != types.MessageTypeDigest {
-			return nil, fmt.Errorf("unexpected ECDSA request %s %s", in.SigningAlgorithm, in.MessageType)
-		}
-		sig, err = ecdsa.SignASN1(rand.Reader, k, in.Message)
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &kms.SignOutput{KeyId: in.KeyId, Signature: sig, SigningAlgorithm: in.SigningAlgorithm}, nil
-}
-
-func newFakeKMS(t *testing.T) *fakeKMS {
-	mldsa65, err := mldsa.GenerateKey(mldsa.MLDSA65())
-	require.NoError(t, err)
-	mldsa87, err := mldsa.GenerateKey(mldsa.MLDSA87())
-	require.NoError(t, err)
-	_, ed, err := ed25519.GenerateKey(rand.Reader)
-	require.NoError(t, err)
-	p384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
-	require.NoError(t, err)
-	p256, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	require.NoError(t, err)
-	return &fakeKMS{keys: map[string]crypto.Signer{
-		"mldsa65": mldsa65,
-		"mldsa87": mldsa87,
-		"ed25519": ed,
-		"p384":    p384,
-		"p256":    p256,
-	}}
+	return client
 }
 
 var hybridTestKeys = map[cert.Curve][2]string{

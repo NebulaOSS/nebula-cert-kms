@@ -4,7 +4,10 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -85,51 +88,94 @@ func Test_ca(t *testing.T) {
 	assert.Equal(t, "", ob.String())
 	assert.Equal(t, "", eb.String())
 
-	// TODO
-	t.Skip("Need to mock AWS KMS to do the rest of the tests")
+	useFakeKMS(t)
+	dir := t.TempDir()
+	crtPath := filepath.Join(dir, "test.crt")
 
-	// create temp cert file
-	crtF, err := os.CreateTemp("", "test.crt")
-	require.NoError(t, err)
-	require.NoError(t, os.Remove(crtF.Name()))
+	// key spec must match the curve
+	ob.Reset()
+	eb.Reset()
+	require.ErrorContains(t, ca([]string{"-name", "test", "-arn", "ed25519", "-out-crt", crtPath}, ob, eb), "KMS key type is invalid, expected P256")
+	require.NoFileExists(t, crtPath)
 
 	// test proper cert with removed empty groups and subnets
 	ob.Reset()
 	eb.Reset()
-	args := []string{"-version", "1", "-name", "test", "-arn", "arn", "-duration", "100m", "-groups", "1,,   2    ,        ,,,3,4,5", "-out-crt", crtF.Name()}
+	args := []string{"-version", "1", "-name", "test", "-arn", "p256", "-duration", "100m", "-groups", "1,,   2    ,        ,,,3,4,5", "-out-crt", crtPath}
 	require.NoError(t, ca(args, ob, eb))
 	assert.Equal(t, "", ob.String())
 	assert.Equal(t, "", eb.String())
 
 	// read cert files
-	rb, _ := os.ReadFile(crtF.Name())
+	rb, _ := os.ReadFile(crtPath)
 	lCrt, b, err := cert.UnmarshalCertificateFromPEM(rb)
 	assert.Empty(t, b)
 	require.NoError(t, err)
 
+	assert.Equal(t, cert.Version1, lCrt.Version())
+	assert.Equal(t, cert.Curve_P256, lCrt.Curve())
 	assert.Equal(t, "test", lCrt.Name())
 	assert.Empty(t, lCrt.Networks())
 	assert.True(t, lCrt.IsCA())
 	assert.Equal(t, []string{"1", "2", "3", "4", "5"}, lCrt.Groups())
 	assert.Empty(t, lCrt.UnsafeNetworks())
-	assert.Len(t, lCrt.PublicKey(), 32)
+	assert.Len(t, lCrt.PublicKey(), 65)
 	assert.Equal(t, time.Duration(time.Minute*100), lCrt.NotAfter().Sub(lCrt.NotBefore()))
 	assert.Equal(t, "", lCrt.Issuer())
 	assert.True(t, lCrt.CheckSignature(lCrt.PublicKey()))
 
-	// create valid cert/key for overwrite tests
-	os.Remove(crtF.Name())
-	ob.Reset()
-	eb.Reset()
-	args = []string{"-version", "1", "-name", "test", "-arn", "arn", "-duration", "100m", "-groups", "1,,   2    ,        ,,,3,4,5", "-out-crt", crtF.Name()}
-	require.NoError(t, ca(args, ob, eb))
-
 	// test that we won't overwrite existing certificate file
 	ob.Reset()
 	eb.Reset()
-	args = []string{"-version", "1", "-name", "test", "-arn", "arn", "-duration", "100m", "-groups", "1,,   2    ,        ,,,3,4,5", "-out-crt", crtF.Name()}
-	require.EqualError(t, ca(args, ob, eb), "refusing to overwrite existing CA key: "+crtF.Name())
+	require.EqualError(t, ca(args, ob, eb), "refusing to overwrite existing CA cert: "+crtPath)
 	assert.Equal(t, "", ob.String())
 	assert.Equal(t, "", eb.String())
-	os.Remove(crtF.Name())
+}
+
+func Test_caCurves(t *testing.T) {
+	useFakeKMS(t)
+
+	tests := []struct {
+		curve     string
+		version   string
+		arns      []string
+		want      cert.Curve
+		pubKeyLen int
+	}{
+		{"P256", "1", []string{"-arn", "p256"}, cert.Curve_P256, 65},
+		{"P256", "2", []string{"-arn", "p256"}, cert.Curve_P256, 65},
+		{"25519", "1", []string{"-arn", "ed25519"}, cert.Curve_CURVE25519, 32},
+		{"25519", "2", []string{"-arn", "ed25519"}, cert.Curve_CURVE25519, 32},
+		{"Ed25519-MLKEM768-MLDSA65", "2", []string{"-arn", "ed25519", "-mldsa-arn", "mldsa65"}, cert.Curve_Ed25519_MLKEM768_MLDSA65, 1952 + 32},
+		{"P384-MLKEM1024-MLDSA87", "2", []string{"-arn", "p384", "-mldsa-arn", "mldsa87"}, cert.Curve_P384_MLKEM1024_MLDSA87, 2592 + 97},
+	}
+	for _, tt := range tests {
+		t.Run(tt.curve+"/v"+tt.version, func(t *testing.T) {
+			if !slices.Contains(supportedCurves(), tt.want) {
+				t.Skipf("%s is not supported by this version of nebula", tt.want)
+			}
+			crtPath := filepath.Join(t.TempDir(), "ca.crt")
+			ob := &bytes.Buffer{}
+			eb := &bytes.Buffer{}
+			args := append([]string{"-curve", tt.curve, "-version", tt.version, "-name", "test", "-out-crt", crtPath}, tt.arns...)
+			require.NoError(t, ca(args, ob, eb))
+			assert.Empty(t, ob.String())
+			assert.Empty(t, eb.String())
+
+			rb, err := os.ReadFile(crtPath)
+			require.NoError(t, err)
+			c, rest, err := cert.UnmarshalCertificateFromPEM(rb)
+			require.NoError(t, err)
+			assert.Empty(t, rest)
+			assert.Equal(t, tt.want, c.Curve())
+			assert.Equal(t, tt.version, fmt.Sprint(uint(c.Version())))
+			assert.Len(t, c.PublicKey(), tt.pubKeyLen)
+			assert.True(t, c.CheckSignature(c.PublicKey()))
+		})
+	}
+
+	// the wrong ML-DSA key
+	crtPath := filepath.Join(t.TempDir(), "ca.crt")
+	require.ErrorContains(t, ca([]string{"-curve", "Ed25519-MLKEM768-MLDSA65", "-name", "test", "-out-crt", crtPath, "-arn", "ed25519", "-mldsa-arn", "mldsa87"}, &bytes.Buffer{}, &bytes.Buffer{}), "expected ML_DSA_65")
+	require.NoFileExists(t, crtPath)
 }

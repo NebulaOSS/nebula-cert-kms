@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"crypto/ecdsa"
+	"crypto/elliptic"
 	"flag"
 	"fmt"
 	"slices"
@@ -75,50 +77,55 @@ func (f *awsFlags) checkFlags(curve cert.Curve) error {
 	return nil
 }
 
+// newKMSClient builds the KMS client the CLI signs with. Tests replace it with a fake.
+var newKMSClient = func(config certkms.AWSConfig) (certkms.KMSClient, error) {
+	return certkms.NewKMSClient(config)
+}
+
 // signer returns the CA public key, as Nebula encodes it, and a signer for the KMS key(s) of curve.
 func (f *awsFlags) signer(curve cert.Curve) ([]byte, cert.SignerLambda, error) {
-	config := certkms.AWSConfig{
+	client, err := newKMSClient(certkms.AWSConfig{
 		AssumeRole: *f.assumeRole,
 		Profile:    *f.profile,
 		Region:     *f.region,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("error creating KMS client: %s", err)
 	}
 
-	if curve.Hybrid() {
-		s, err := certkms.BasicHybridSigner(config, curve, *f.arn, *f.mldsaArn)
-		if err != nil {
-			return nil, nil, fmt.Errorf("error creating KMS Signer: %s", err)
-		}
-		return s.PublicKey(), s.CertSignerLambda(), nil
+	var cs *certkms.CASigner
+	switch {
+	case curve.Hybrid():
+		cs, err = certkms.HybridSigner(context.TODO(), client, curve, *f.arn, *f.mldsaArn)
+	case curve == cert.Curve_CURVE25519:
+		cs, err = certkms.Ed25519Signer(context.TODO(), client, *f.arn)
+	case curve == cert.Curve_P256:
+		return p256Signer(client, *f.arn)
+	default:
+		return nil, nil, fmt.Errorf("invalid curve: %s", curve)
 	}
-
-	if curve == cert.Curve_CURVE25519 {
-		s, err := certkms.BasicEd25519Signer(config, *f.arn)
-		if err != nil {
-			return nil, nil, fmt.Errorf("error creating KMS Signer: %s", err)
-		}
-		return s.PublicKey(), s.CertSignerLambda(), nil
+	if err != nil {
+		return nil, nil, fmt.Errorf("error creating KMS Signer: %s", err)
 	}
+	return cs.PublicKey(), cs.CertSignerLambda(), nil
+}
 
-	s, err := certkms.BasicSigner(config, *f.arn)
+func p256Signer(client certkms.KMSClient, arn string) ([]byte, cert.SignerLambda, error) {
+	s, err := certkms.Signer(client, arn)
 	if err != nil {
 		return nil, nil, fmt.Errorf("error creating KMS Signer: %s", err)
 	}
 
-	switch curve {
-	case cert.Curve_P256:
-		pubkey, ok := s.Public().(*ecdsa.PublicKey)
-		if !ok {
-			return nil, nil, fmt.Errorf("KMS key type is invalid, expected P256 but got: %T", s.Public())
-		}
-
-		// ecdh.Bytes lets us get at the encoded bytes, even though
-		// we aren't using ECDH here.
-		ePub, err := pubkey.ECDH()
-		if err != nil {
-			return nil, nil, fmt.Errorf("error while converting ecdsa key: %s", err)
-		}
-		return ePub.Bytes(), s.CertSignerLambda(), nil
-	default:
-		return nil, nil, fmt.Errorf("invalid curve: %s", curve)
+	pubkey, ok := s.Public().(*ecdsa.PublicKey)
+	if !ok || pubkey.Curve != elliptic.P256() {
+		return nil, nil, fmt.Errorf("KMS key type is invalid, expected P256 but got: %T", s.Public())
 	}
+
+	// ecdh.Bytes lets us get at the encoded bytes, even though
+	// we aren't using ECDH here.
+	ePub, err := pubkey.ECDH()
+	if err != nil {
+		return nil, nil, fmt.Errorf("error while converting ecdsa key: %s", err)
+	}
+	return ePub.Bytes(), s.CertSignerLambda(), nil
 }

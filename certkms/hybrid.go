@@ -102,7 +102,7 @@ func HybridCurves() []cert.Curve {
 // BasicHybridSigner builds a CASigner from a basic AWS config. classicalARN is the Ed25519 or ECDSA key
 // and mldsaARN the ML-DSA key the hybrid curve calls for.
 func BasicHybridSigner(config AWSConfig, curve cert.Curve, classicalARN, mldsaARN string) (*CASigner, error) {
-	client, err := newKMSClient(config)
+	client, err := NewKMSClient(config)
 	if err != nil {
 		return nil, err
 	}
