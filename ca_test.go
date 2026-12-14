@@ -25,15 +25,17 @@ func Test_caHelp(t *testing.T) {
 		"Usage of "+os.Args[0]+" ca <flags>: create a self signed certificate authority\n"+
 			"  Pass \"-\" to any path flag to read from stdin or write to stdout.\n"+
 			"  -arn string\n"+
-			"    \tAWS ARN\n"+
+			"    \tAWS ARN of the KMS key (ECC_NIST_P256 or ECC_NIST_EDWARDS25519). For hybrid curves, the classical key\n"+
 			"  -assume-role string\n"+
 			"    \tOptional: AWS AssumeRole\n"+
 			"  -curve string\n"+
-			"    \tECDSA Curve (P256) (default \"P256\")\n"+
+			"    \tCurve: "+curveNames()+" (default \"P256\")\n"+
 			"  -duration duration\n"+
 			"    \tOptional: amount of time the certificate should be valid for. Valid time units are seconds: \"s\", minutes: \"m\", hours: \"h\" (default 8760h0m0s)\n"+
 			"  -groups string\n"+
 			"    \tOptional: comma separated list of groups. This will limit which groups subordinate certs can use\n"+
+			"  -mldsa-arn string\n"+
+			"    \tRequired for hybrid curves: AWS ARN of the ML-DSA KMS key\n"+
 			"  -name string\n"+
 			"    \tRequired: name of the certificate authority\n"+
 			"  -networks string\n"+
@@ -72,6 +74,14 @@ func Test_ca(t *testing.T) {
 
 	// ipv4 only subnets
 	assertHelpError(t, ca([]string{"-version", "1", "-name", "ipv6", "-arn", "arn", "-unsafe-networks", "100::100/100"}, ob, eb), "invalid -unsafe-networks definition: v1 certificates can only be ipv4, have 100::100/100")
+	assert.Equal(t, "", ob.String())
+	assert.Equal(t, "", eb.String())
+
+	// curves
+	assertHelpError(t, ca([]string{"-name", "test", "-arn", "arn", "-curve", "nope"}, ob, eb), "invalid -curve nope, must be one of: "+curveNames())
+	assertHelpError(t, ca([]string{"-name", "test", "-arn", "arn", "-curve", "Ed25519-MLKEM768-MLDSA65"}, ob, eb), "-mldsa-arn is required for curve Ed25519-MLKEM768-MLDSA65")
+	assertHelpError(t, ca([]string{"-name", "test", "-arn", "arn", "-mldsa-arn", "arn2"}, ob, eb), "-mldsa-arn is only valid for hybrid curves")
+	assertHelpError(t, ca([]string{"-version", "1", "-name", "test", "-arn", "arn", "-mldsa-arn", "arn2", "-curve", "Ed25519-MLKEM768-MLDSA65"}, ob, eb), "-curve Ed25519-MLKEM768-MLDSA65 does not support -version 1")
 	assert.Equal(t, "", ob.String())
 	assert.Equal(t, "", eb.String())
 

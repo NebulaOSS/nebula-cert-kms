@@ -22,7 +22,7 @@ func Test_signHelp(t *testing.T) {
 		"Usage of "+os.Args[0]+" sign <flags>: create and sign a certificate\n"+
 			"  Pass \"-\" to any path flag to read from stdin or write to stdout.\n"+
 			"  -arn string\n"+
-			"    \tAWS ARN\n"+
+			"    \tAWS ARN of the KMS key (ECC_NIST_P256 or ECC_NIST_EDWARDS25519). For hybrid curves, the classical key\n"+
 			"  -assume-role string\n"+
 			"    \tOptional: AWS AssumeRole\n"+
 			"  -ca-crt string\n"+
@@ -33,6 +33,8 @@ func Test_signHelp(t *testing.T) {
 			"    \tOptional: comma separated list of groups\n"+
 			"  -in-pub string\n"+
 			"    \tOptional (if out-key not set): path to read a previously generated public key\n"+
+			"  -mldsa-arn string\n"+
+			"    \tRequired for hybrid curves: AWS ARN of the ML-DSA KMS key\n"+
 			"  -name string\n"+
 			"    \tRequired: name of the cert, usually a hostname\n"+
 			"  -networks string\n"+

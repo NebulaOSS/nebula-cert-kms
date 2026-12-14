@@ -28,6 +28,14 @@ type AWSConfig struct {
 // BasicSigner builds a NebulaSigner from a basic AWS config.
 // More complicated uses can use Signer
 func BasicSigner(config AWSConfig, arn string) (*NebulaSigner, error) {
+	kmsClient, err := newKMSClient(config)
+	if err != nil {
+		return nil, err
+	}
+	return Signer(kmsClient, arn)
+}
+
+func newKMSClient(config AWSConfig) (*kms.Client, error) {
 	var opts []func(*awsconfig.LoadOptions) error
 	if config.Region != "" {
 		opts = append(opts, awsconfig.WithRegion(config.Region))
@@ -48,8 +56,7 @@ func BasicSigner(config AWSConfig, arn string) (*NebulaSigner, error) {
 		cfg.Credentials = aws.NewCredentialsCache(creds)
 	}
 
-	kmsClient := kms.NewFromConfig(cfg)
-	return Signer(kmsClient, arn)
+	return kms.NewFromConfig(cfg), nil
 }
 
 // Signer builds a NebulaSigner using kmssigner and the given kms.Client

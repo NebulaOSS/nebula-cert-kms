@@ -1,0 +1,124 @@
+package main
+
+import (
+	"crypto/ecdsa"
+	"flag"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/nebulaoss/nebula-cert-kms/certkms"
+	"github.com/slackhq/nebula/cert"
+)
+
+type awsFlags struct {
+	assumeRole *string
+	profile    *string
+	region     *string
+	arn        *string
+	mldsaArn   *string
+}
+
+func newAWSFlags(set *flag.FlagSet) *awsFlags {
+	return &awsFlags{
+		assumeRole: set.String("assume-role", "", "Optional: AWS AssumeRole"),
+		profile:    set.String("profile", "", "Optional: AWS Profile"),
+		region:     set.String("region", "", "Optional: AWS Region"),
+		arn:        set.String("arn", "", "AWS ARN of the KMS key (ECC_NIST_P256 or ECC_NIST_EDWARDS25519). For hybrid curves, the classical key"),
+		mldsaArn:   set.String("mldsa-arn", "", "Required for hybrid curves: AWS ARN of the ML-DSA KMS key"),
+	}
+}
+
+// supportedCurves returns the curves a KMS backed CA can use.
+func supportedCurves() []cert.Curve {
+	return append([]cert.Curve{cert.Curve_P256, cert.Curve_CURVE25519}, certkms.HybridCurves()...)
+}
+
+func curveNames() string {
+	var names []string
+	for _, c := range supportedCurves() {
+		names = append(names, curveName(c))
+	}
+	return strings.Join(names, ", ")
+}
+
+// curveName returns the name of c as nebula-cert -curve shows it.
+func curveName(c cert.Curve) string {
+	for _, name := range cert.CurveFlags() {
+		if cc, ok := cert.CurveByName(name); ok && cc == c {
+			return name
+		}
+	}
+	return c.String()
+}
+
+func parseCurve(name string) (cert.Curve, error) {
+	c, ok := cert.CurveByName(name)
+	if !ok || !slices.Contains(supportedCurves(), c) {
+		return 0, newHelpErrorf("invalid -curve %s, must be one of: %s", name, curveNames())
+	}
+	return c, nil
+}
+
+// checkFlags validates the KMS key flags for curve.
+func (f *awsFlags) checkFlags(curve cert.Curve) error {
+	if err := mustFlagString("arn", f.arn); err != nil {
+		return err
+	}
+	if curve.Hybrid() {
+		if *f.mldsaArn == "" {
+			return newHelpErrorf("-mldsa-arn is required for curve %s", curveName(curve))
+		}
+	} else if *f.mldsaArn != "" {
+		return newHelpErrorf("-mldsa-arn is only valid for hybrid curves")
+	}
+	return nil
+}
+
+// signer returns the CA public key, as Nebula encodes it, and a signer for the KMS key(s) of curve.
+func (f *awsFlags) signer(curve cert.Curve) ([]byte, cert.SignerLambda, error) {
+	config := certkms.AWSConfig{
+		AssumeRole: *f.assumeRole,
+		Profile:    *f.profile,
+		Region:     *f.region,
+	}
+
+	if curve.Hybrid() {
+		s, err := certkms.BasicHybridSigner(config, curve, *f.arn, *f.mldsaArn)
+		if err != nil {
+			return nil, nil, fmt.Errorf("error creating KMS Signer: %s", err)
+		}
+		return s.PublicKey(), s.CertSignerLambda(), nil
+	}
+
+	if curve == cert.Curve_CURVE25519 {
+		s, err := certkms.BasicEd25519Signer(config, *f.arn)
+		if err != nil {
+			return nil, nil, fmt.Errorf("error creating KMS Signer: %s", err)
+		}
+		return s.PublicKey(), s.CertSignerLambda(), nil
+	}
+
+	s, err := certkms.BasicSigner(config, *f.arn)
+	if err != nil {
+		return nil, nil, fmt.Errorf("error creating KMS Signer: %s", err)
+	}
+
+	switch curve {
+	case cert.Curve_P256:
+		pubkey, ok := s.Public().(*ecdsa.PublicKey)
+		if !ok {
+			return nil, nil, fmt.Errorf("KMS key type is invalid, expected P256 but got: %T", s.Public())
+		}
+
+		// ecdh.Bytes lets us get at the encoded bytes, even though
+		// we aren't using ECDH here.
+		ePub, err := pubkey.ECDH()
+		if err != nil {
+			return nil, nil, fmt.Errorf("error while converting ecdsa key: %s", err)
+		}
+		return ePub.Bytes(), s.CertSignerLambda(), nil
+	default:
+		return nil, nil, fmt.Errorf("invalid curve: %s", curve)
+	}
+}
