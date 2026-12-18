@@ -2,21 +2,17 @@ package main
 
 import (
 	"bytes"
-	"crypto/ecdh"
-	"crypto/ecdsa"
-	"crypto/rand"
 	"flag"
 	"fmt"
 	"io"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
-	"github.com/nebulaoss/nebula-cert-kms/certkms"
 	"github.com/skip2/go-qrcode"
 	"github.com/slackhq/nebula/cert"
-	"golang.org/x/crypto/curve25519"
 )
 
 type signFlags struct {
@@ -33,10 +29,7 @@ type signFlags struct {
 	outQRPath      *string
 	groups         *string
 
-	assumeRole *string
-	profile    *string
-	region     *string
-	arn        *string
+	aws *awsFlags
 }
 
 func newSignFlags() *signFlags {
@@ -54,10 +47,7 @@ func newSignFlags() *signFlags {
 	sf.outQRPath = sf.set.String("out-qr", "", "Optional: output a qr code image (png) of the certificate")
 	sf.groups = sf.set.String("groups", "", "Optional: comma separated list of groups")
 
-	sf.assumeRole = sf.set.String("assume-role", "", "Optional: AWS AssumeRole")
-	sf.profile = sf.set.String("profile", "", "Optional: AWS Profile")
-	sf.region = sf.set.String("region", "", "Optional: AWS Region")
-	sf.arn = sf.set.String("arn", "", "AWS ARN")
+	sf.aws = newAWSFlags(sf.set)
 
 	return &sf
 }
@@ -123,36 +113,28 @@ func signCert(args []string, out io.Writer, errOut io.Writer) error {
 		return fmt.Errorf("error while parsing ca-crt: %s", err)
 	}
 
-	s, err := certkms.BasicSigner(certkms.AWSConfig{
-		AssumeRole: *sf.assumeRole,
-		Profile:    *sf.profile,
-		Region:     *sf.region,
-	}, *sf.arn)
-	if err != nil {
-		return fmt.Errorf("error creating KMS Signer: %s", err)
+	curve := caCert.Curve()
+	if !slices.Contains(supportedCurves(), curve) {
+		return fmt.Errorf("invalid curve: %s", curve)
+	}
+	if err := checkFIPS(curve); err != nil {
+		return err
+	}
+	if err := sf.aws.checkFlags(curve); err != nil {
+		return err
 	}
 
-	curve := caCert.Curve()
+	if version == 0 && !curve.SupportsVersion(cert.Version1) {
+		// Hybrid curves are v2 only, so the default is to create only a v2 certificate
+		version = cert.Version2
+	}
+	if version != 0 && !curve.SupportsVersion(version) {
+		return newHelpErrorf("a %s CA is incompatible with version %d certificates", curveName(curve), version)
+	}
 
-	var arnPub []byte
-	switch curve {
-	case cert.Curve_P256:
-		curve = cert.Curve_P256
-
-		pubkey, ok := s.Public().(*ecdsa.PublicKey)
-		if !ok {
-			return fmt.Errorf("KMS key type is invalid, expected P256 but got: %T", s.Public())
-		}
-
-		// ecdh.Bytes lets us get at the encoded bytes, even though
-		// we aren't using ECDH here.
-		ePub, err := pubkey.ECDH()
-		if err != nil {
-			return fmt.Errorf("error while converting ecdsa key: %s", err)
-		}
-		arnPub = ePub.Bytes()
-	default:
-		return fmt.Errorf("invalid curve: %s", curve)
+	arnPub, signer, err := sf.aws.signer(curve)
+	if err != nil {
+		return err
 	}
 
 	if !bytes.Equal(caCert.PublicKey(), arnPub) {
@@ -234,7 +216,10 @@ func signCert(args []string, out io.Writer, errOut io.Writer) error {
 			return fmt.Errorf("curve of in-pub does not match ca")
 		}
 	} else {
-		pub, rawPriv = newKeypair(curve)
+		pub, rawPriv, err = cert.GenerateKeypair(curve)
+		if err != nil {
+			return fmt.Errorf("error while generating %s keys: %s", curve, err)
+		}
 	}
 
 	if !isStdio(*sf.outCertPath) {
@@ -279,9 +264,9 @@ func signCert(args []string, out io.Writer, errOut io.Writer) error {
 		}
 
 		var nc cert.Certificate
-		nc, err = t.SignWith(caCert, curve, s.CertSignerLambda())
+		nc, err = t.SignWith(caCert, curve, signer)
 		if err != nil {
-			return fmt.Errorf("error while signing with PKCS#11: %w", err)
+			return fmt.Errorf("error while signing with KMS: %w", err)
 		}
 
 		crts = append(crts, nc)
@@ -302,9 +287,9 @@ func signCert(args []string, out io.Writer, errOut io.Writer) error {
 		}
 
 		var nc cert.Certificate
-		nc, err = t.SignWith(caCert, curve, s.CertSignerLambda())
+		nc, err = t.SignWith(caCert, curve, signer)
 		if err != nil {
-			return fmt.Errorf("error while signing with PKCS#11: %w", err)
+			return fmt.Errorf("error while signing with KMS: %w", err)
 		}
 
 		crts = append(crts, nc)
@@ -350,40 +335,6 @@ func signCert(args []string, out io.Writer, errOut io.Writer) error {
 	}
 
 	return nil
-}
-
-func newKeypair(curve cert.Curve) ([]byte, []byte) {
-	switch curve {
-	case cert.Curve_CURVE25519:
-		return x25519Keypair()
-	case cert.Curve_P256:
-		return p256Keypair()
-	default:
-		return nil, nil
-	}
-}
-
-func x25519Keypair() ([]byte, []byte) {
-	privkey := make([]byte, 32)
-	if _, err := io.ReadFull(rand.Reader, privkey); err != nil {
-		panic(err)
-	}
-
-	pubkey, err := curve25519.X25519(privkey, curve25519.Basepoint)
-	if err != nil {
-		panic(err)
-	}
-
-	return pubkey, privkey
-}
-
-func p256Keypair() ([]byte, []byte) {
-	privkey, err := ecdh.P256().GenerateKey(rand.Reader)
-	if err != nil {
-		panic(err)
-	}
-	pubkey := privkey.PublicKey()
-	return pubkey.Bytes(), privkey.Bytes()
 }
 
 func signSummary() string {
