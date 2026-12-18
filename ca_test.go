@@ -28,7 +28,7 @@ func Test_caHelp(t *testing.T) {
 		"Usage of "+os.Args[0]+" ca <flags>: create a self signed certificate authority\n"+
 			"  Pass \"-\" to any path flag to read from stdin or write to stdout.\n"+
 			"  -arn string\n"+
-			"    \tAWS ARN of the KMS key (ECC_NIST_P256 or ECC_NIST_EDWARDS25519). For hybrid curves, the classical key\n"+
+			"    \tAWS ARN of the KMS key (ECC_NIST_P256 or ECC_NIST_EDWARDS25519). For hybrid curves, the classical key. Not used for pure ML-DSA curves\n"+
 			"  -assume-role string\n"+
 			"    \tOptional: AWS AssumeRole\n"+
 			"  -curve string\n"+
@@ -38,7 +38,7 @@ func Test_caHelp(t *testing.T) {
 			"  -groups string\n"+
 			"    \tOptional: comma separated list of groups. This will limit which groups subordinate certs can use\n"+
 			"  -mldsa-arn string\n"+
-			"    \tRequired for hybrid curves: AWS ARN of the ML-DSA KMS key\n"+
+			"    \tRequired for hybrid and pure ML-DSA curves: AWS ARN of the ML-DSA KMS key\n"+
 			"  -name string\n"+
 			"    \tRequired: name of the certificate authority\n"+
 			"  -networks string\n"+
@@ -83,8 +83,11 @@ func Test_ca(t *testing.T) {
 	// curves
 	assertHelpError(t, ca([]string{"-name", "test", "-arn", "arn", "-curve", "nope"}, ob, eb), "invalid -curve nope, must be one of: "+curveNames())
 	assertHelpError(t, ca([]string{"-name", "test", "-arn", "arn", "-curve", "Ed25519-MLKEM768-MLDSA65"}, ob, eb), "-mldsa-arn is required for curve Ed25519-MLKEM768-MLDSA65")
-	assertHelpError(t, ca([]string{"-name", "test", "-arn", "arn", "-mldsa-arn", "arn2"}, ob, eb), "-mldsa-arn is only valid for hybrid curves")
+	assertHelpError(t, ca([]string{"-name", "test", "-arn", "arn", "-mldsa-arn", "arn2"}, ob, eb), "-mldsa-arn is only valid for hybrid and ML-DSA curves")
 	assertHelpError(t, ca([]string{"-version", "1", "-name", "test", "-arn", "arn", "-mldsa-arn", "arn2", "-curve", "Ed25519-MLKEM768-MLDSA65"}, ob, eb), "-curve Ed25519-MLKEM768-MLDSA65 does not support -version 1")
+	assertHelpError(t, ca([]string{"-name", "test", "-arn", "arn", "-curve", "MLKEM1024-MLDSA87"}, ob, eb), "-mldsa-arn is required for curve MLKEM1024-MLDSA87")
+	assertHelpError(t, ca([]string{"-name", "test", "-arn", "arn", "-mldsa-arn", "arn2", "-curve", "MLKEM1024-MLDSA87"}, ob, eb), "-arn is not used for curve MLKEM1024-MLDSA87, use -mldsa-arn")
+	assertHelpError(t, ca([]string{"-version", "1", "-name", "test", "-mldsa-arn", "arn2", "-curve", "MLKEM1024-MLDSA87"}, ob, eb), "-curve MLKEM1024-MLDSA87 does not support -version 1")
 	assert.Equal(t, "", ob.String())
 	assert.Equal(t, "", eb.String())
 
@@ -148,6 +151,7 @@ func Test_caCurves(t *testing.T) {
 		{"25519", "2", []string{"-arn", "ed25519"}, cert.Curve_CURVE25519, 32},
 		{"Ed25519-MLKEM768-MLDSA65", "2", []string{"-arn", "ed25519", "-mldsa-arn", "mldsa65"}, cert.Curve_Ed25519_MLKEM768_MLDSA65, 1952 + 32},
 		{"P384-MLKEM1024-MLDSA87", "2", []string{"-arn", "p384", "-mldsa-arn", "mldsa87"}, cert.Curve_P384_MLKEM1024_MLDSA87, 2592 + 97},
+		{"MLKEM1024-MLDSA87", "2", []string{"-mldsa-arn", "mldsa87"}, cert.Curve_MLKEM1024_MLDSA87, 2592},
 	}
 	for _, tt := range tests {
 		t.Run(tt.curve+"/v"+tt.version, func(t *testing.T) {

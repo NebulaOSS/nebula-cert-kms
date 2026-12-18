@@ -64,6 +64,9 @@ func ca(args []string, out io.Writer, errOut io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if err := checkFIPS(curve); err != nil {
+		return err
+	}
 	if err := cf.aws.checkFlags(curve); err != nil {
 		return err
 	}

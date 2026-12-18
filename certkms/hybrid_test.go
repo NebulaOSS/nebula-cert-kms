@@ -3,6 +3,7 @@ package certkms
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"net/netip"
 	"testing"
 	"time"
@@ -151,4 +152,59 @@ func TestEd25519Signer(t *testing.T) {
 
 	_, err = s.CertSignerLambda()(make([]byte, maxRawMessageSize+1))
 	require.ErrorContains(t, err, "too large")
+}
+
+func TestMLDSASigner(t *testing.T) {
+	require.Equal(t, []cert.Curve{cert.Curve_MLKEM1024_MLDSA87}, MLDSACurves())
+	client := newFakeKMS(t)
+	curve := cert.Curve_MLKEM1024_MLDSA87
+
+	s, err := MLDSASigner(context.Background(), client, curve, "mldsa87")
+	require.NoError(t, err)
+	assert.Equal(t, curve, s.Curve())
+	assert.Len(t, s.PublicKey(), mldsa.MLDSA87PublicKeySize)
+
+	now := time.Now()
+	caTBS := &cert.TBSCertificate{
+		Version:   cert.Version2,
+		Name:      "kms ca",
+		NotBefore: now,
+		NotAfter:  now.Add(time.Hour),
+		PublicKey: s.PublicKey(),
+		IsCA:      true,
+		Curve:     curve,
+	}
+	ca, err := caTBS.SignWith(nil, curve, s.CertSignerLambda())
+	require.NoError(t, err)
+	assert.True(t, ca.CheckSignature(ca.PublicKey()))
+
+	pub, _, err := cert.GenerateKeypair(curve)
+	require.NoError(t, err)
+	hostTBS := &cert.TBSCertificate{
+		Version:   cert.Version2,
+		Name:      "host",
+		Networks:  []netip.Prefix{netip.MustParsePrefix("10.0.0.1/24")},
+		NotBefore: now,
+		NotAfter:  now.Add(time.Minute),
+		PublicKey: pub,
+		Curve:     curve,
+	}
+	host, err := hostTBS.SignWith(ca, curve, s.CertSignerLambda())
+	require.NoError(t, err)
+	pool := cert.NewCAPool()
+	require.NoError(t, pool.AddCA(ca))
+	_, err = pool.VerifyCertificate(now, host)
+	require.NoError(t, err)
+
+	// a message larger than KMS's RAW limit still signs
+	sig, err := s.CertSignerLambda()(make([]byte, 8192))
+	require.NoError(t, err)
+	assert.Len(t, sig, mldsa.MLDSA87SignatureSize)
+
+	_, err = MLDSASigner(context.Background(), client, curve, "mldsa65")
+	require.ErrorContains(t, err, "KMS key mldsa65 has key spec ML_DSA_65, expected ML_DSA_87")
+	_, err = MLDSASigner(context.Background(), client, curve, "p384")
+	require.ErrorContains(t, err, "expected ML_DSA_87")
+	_, err = MLDSASigner(context.Background(), client, cert.Curve_P384_MLKEM1024_MLDSA87, "mldsa87")
+	require.ErrorContains(t, err, "unsupported ML-DSA curve")
 }

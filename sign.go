@@ -117,6 +117,9 @@ func signCert(args []string, out io.Writer, errOut io.Writer) error {
 	if !slices.Contains(supportedCurves(), curve) {
 		return fmt.Errorf("invalid curve: %s", curve)
 	}
+	if err := checkFIPS(curve); err != nil {
+		return err
+	}
 	if err := sf.aws.checkFlags(curve); err != nil {
 		return err
 	}

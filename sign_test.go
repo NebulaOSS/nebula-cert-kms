@@ -29,7 +29,7 @@ func Test_signHelp(t *testing.T) {
 		"Usage of "+os.Args[0]+" sign <flags>: create and sign a certificate\n"+
 			"  Pass \"-\" to any path flag to read from stdin or write to stdout.\n"+
 			"  -arn string\n"+
-			"    \tAWS ARN of the KMS key (ECC_NIST_P256 or ECC_NIST_EDWARDS25519). For hybrid curves, the classical key\n"+
+			"    \tAWS ARN of the KMS key (ECC_NIST_P256 or ECC_NIST_EDWARDS25519). For hybrid curves, the classical key. Not used for pure ML-DSA curves\n"+
 			"  -assume-role string\n"+
 			"    \tOptional: AWS AssumeRole\n"+
 			"  -ca-crt string\n"+
@@ -41,7 +41,7 @@ func Test_signHelp(t *testing.T) {
 			"  -in-pub string\n"+
 			"    \tOptional (if out-key not set): path to read a previously generated public key\n"+
 			"  -mldsa-arn string\n"+
-			"    \tRequired for hybrid curves: AWS ARN of the ML-DSA KMS key\n"+
+			"    \tRequired for hybrid and pure ML-DSA curves: AWS ARN of the ML-DSA KMS key\n"+
 			"  -name string\n"+
 			"    \tRequired: name of the cert, usually a hostname\n"+
 			"  -networks string\n"+
@@ -104,7 +104,7 @@ func Test_signCert(t *testing.T) {
 	require.NoFileExists(t, filepath.Join(dir, "x.crt"))
 
 	// -mldsa-arn is only for hybrid CAs
-	assertHelpError(t, signCert([]string{"-ca-crt", caPath, "-arn", "p256", "-mldsa-arn", "mldsa65", "-name", "test", "-networks", "10.1.0.1/24"}, ob, eb), "-mldsa-arn is only valid for hybrid curves")
+	assertHelpError(t, signCert([]string{"-ca-crt", caPath, "-arn", "p256", "-mldsa-arn", "mldsa65", "-name", "test", "-networks", "10.1.0.1/24"}, ob, eb), "-mldsa-arn is only valid for hybrid and ML-DSA curves")
 
 	// ca constraints are enforced
 	require.ErrorContains(t, signCert([]string{"-ca-crt", caPath, "-arn", "p256", "-name", "test", "-networks", "10.2.0.1/24", "-out-crt", filepath.Join(dir, "x.crt"), "-out-key", filepath.Join(dir, "x.key")}, ob, eb), "outside the limitations of the signing ca")
@@ -183,6 +183,7 @@ func Test_signCurves(t *testing.T) {
 		{cert.Curve_CURVE25519, []string{"-arn", "ed25519"}, []cert.Version{cert.Version1, cert.Version2}},
 		{cert.Curve_Ed25519_MLKEM768_MLDSA65, []string{"-arn", "ed25519", "-mldsa-arn", "mldsa65"}, []cert.Version{cert.Version2}},
 		{cert.Curve_P384_MLKEM1024_MLDSA87, []string{"-arn", "p384", "-mldsa-arn", "mldsa87"}, []cert.Version{cert.Version2}},
+		{cert.Curve_MLKEM1024_MLDSA87, []string{"-mldsa-arn", "mldsa87"}, []cert.Version{cert.Version2}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.curve.String(), func(t *testing.T) {
@@ -216,6 +217,12 @@ func Test_signCurves(t *testing.T) {
 			}
 			verifyCerts(t, []cert.Certificate{caCert}, crts)
 
+			if isMLDSACurve(tt.curve) {
+				// pure ML-DSA CAs take only the ML-DSA key, and only make v2 certificates
+				assertHelpError(t, signCert([]string{"-ca-crt", caPath, "-arn", "mldsa87", "-name", "host2", "-networks", "10.0.0.2/24"}, ob, eb), "-mldsa-arn is required for curve "+curveName(tt.curve))
+				assertHelpError(t, signCert([]string{"-ca-crt", caPath, "-arn", "p384", "-mldsa-arn", "mldsa87", "-name", "host2", "-networks", "10.0.0.2/24"}, ob, eb), "-arn is not used for curve "+curveName(tt.curve)+", use -mldsa-arn")
+				assertHelpError(t, signCert(append([]string{"-ca-crt", caPath, "-version", "1", "-name", "host2", "-networks", "10.0.0.2/24"}, tt.arns...), ob, eb), "a "+curveName(tt.curve)+" CA is incompatible with version 1 certificates")
+			}
 			if tt.curve.Hybrid() {
 				// hybrid CAs need both keys, and only make v2 certificates
 				assertHelpError(t, signCert([]string{"-ca-crt", caPath, "-arn", tt.arns[1], "-name", "host2", "-networks", "10.0.0.2/24"}, ob, eb), "-mldsa-arn is required for curve "+curveName(tt.curve))

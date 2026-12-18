@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/fips140"
 	"flag"
 	"fmt"
 	"slices"
@@ -26,14 +27,21 @@ func newAWSFlags(set *flag.FlagSet) *awsFlags {
 		assumeRole: set.String("assume-role", "", "Optional: AWS AssumeRole"),
 		profile:    set.String("profile", "", "Optional: AWS Profile"),
 		region:     set.String("region", "", "Optional: AWS Region"),
-		arn:        set.String("arn", "", "AWS ARN of the KMS key (ECC_NIST_P256 or ECC_NIST_EDWARDS25519). For hybrid curves, the classical key"),
-		mldsaArn:   set.String("mldsa-arn", "", "Required for hybrid curves: AWS ARN of the ML-DSA KMS key"),
+		arn:        set.String("arn", "", "AWS ARN of the KMS key (ECC_NIST_P256 or ECC_NIST_EDWARDS25519). For hybrid curves, the classical key. Not used for pure ML-DSA curves"),
+		mldsaArn:   set.String("mldsa-arn", "", "Required for hybrid and pure ML-DSA curves: AWS ARN of the ML-DSA KMS key"),
 	}
 }
 
 // supportedCurves returns the curves a KMS backed CA can use.
 func supportedCurves() []cert.Curve {
-	return append([]cert.Curve{cert.Curve_P256, cert.Curve_CURVE25519}, certkms.HybridCurves()...)
+	curves := []cert.Curve{cert.Curve_P256, cert.Curve_CURVE25519}
+	curves = append(curves, certkms.HybridCurves()...)
+	return append(curves, certkms.MLDSACurves()...)
+}
+
+// isMLDSACurve reports whether curve signs with an ML-DSA key alone.
+func isMLDSACurve(curve cert.Curve) bool {
+	return slices.Contains(certkms.MLDSACurves(), curve)
 }
 
 func curveNames() string {
@@ -62,17 +70,38 @@ func parseCurve(name string) (cert.Curve, error) {
 	return c, nil
 }
 
+// checkFIPS rejects curves FIPS 140-only mode does not allow, as nebula-cert does.
+func checkFIPS(curve cert.Curve) error {
+	if fips140.Enforced() && !curve.FIPSApproved() {
+		return fmt.Errorf("use of %s is not allowed in FIPS 140-only mode", curve)
+	}
+	return nil
+}
+
 // checkFlags validates the KMS key flags for curve.
 func (f *awsFlags) checkFlags(curve cert.Curve) error {
-	if err := mustFlagString("arn", f.arn); err != nil {
-		return err
-	}
-	if curve.Hybrid() {
+	switch {
+	case isMLDSACurve(curve):
 		if *f.mldsaArn == "" {
 			return newHelpErrorf("-mldsa-arn is required for curve %s", curveName(curve))
 		}
-	} else if *f.mldsaArn != "" {
-		return newHelpErrorf("-mldsa-arn is only valid for hybrid curves")
+		if *f.arn != "" {
+			return newHelpErrorf("-arn is not used for curve %s, use -mldsa-arn", curveName(curve))
+		}
+	case curve.Hybrid():
+		if err := mustFlagString("arn", f.arn); err != nil {
+			return err
+		}
+		if *f.mldsaArn == "" {
+			return newHelpErrorf("-mldsa-arn is required for curve %s", curveName(curve))
+		}
+	default:
+		if err := mustFlagString("arn", f.arn); err != nil {
+			return err
+		}
+		if *f.mldsaArn != "" {
+			return newHelpErrorf("-mldsa-arn is only valid for hybrid and ML-DSA curves")
+		}
 	}
 	return nil
 }
@@ -95,6 +124,8 @@ func (f *awsFlags) signer(curve cert.Curve) ([]byte, cert.SignerLambda, error) {
 
 	var cs *certkms.CASigner
 	switch {
+	case isMLDSACurve(curve):
+		cs, err = certkms.MLDSASigner(context.TODO(), client, curve, *f.mldsaArn)
 	case curve.Hybrid():
 		cs, err = certkms.HybridSigner(context.TODO(), client, curve, *f.arn, *f.mldsaArn)
 	case curve == cert.Curve_CURVE25519:

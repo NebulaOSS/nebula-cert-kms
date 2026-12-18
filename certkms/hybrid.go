@@ -6,7 +6,6 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/mldsa"
-	"crypto/sha3"
 	"crypto/sha512"
 	"crypto/x509"
 	"fmt"
@@ -17,7 +16,7 @@ import (
 	"github.com/slackhq/nebula/cert"
 )
 
-// KMSClient is the subset of *kms.Client used to sign with hybrid curves.
+// KMSClient is the subset of *kms.Client used to sign certificates.
 type KMSClient interface {
 	GetPublicKey(ctx context.Context, params *kms.GetPublicKeyInput, optFns ...func(*kms.Options)) (*kms.GetPublicKeyOutput, error)
 	Sign(ctx context.Context, params *kms.SignInput, optFns ...func(*kms.Options)) (*kms.SignOutput, error)
@@ -120,13 +119,9 @@ func HybridSigner(ctx context.Context, client KMSClient, curve cert.Curve, class
 		return nil, fmt.Errorf("unsupported hybrid curve: %s", curve)
 	}
 
-	mldsaPub, err := kmsPublicKey(ctx, client, mldsaARN, hc.mldsaKeySpec)
+	mk, err := newMLDSAKey(ctx, client, mldsaARN, hc.mldsa, hc.mldsaKeySpec)
 	if err != nil {
-		return nil, fmt.Errorf("ML-DSA key: %w", err)
-	}
-	mldsaPK, ok := mldsaPub.(*mldsa.PublicKey)
-	if !ok || mldsaPK.Parameters() != hc.mldsa {
-		return nil, fmt.Errorf("ML-DSA key: expected %s but got: %T", hc.mldsa, mldsaPub)
+		return nil, err
 	}
 
 	classicalPub, err := kmsPublicKey(ctx, client, classicalARN, hc.classicalKeySpec)
@@ -138,32 +133,21 @@ func HybridSigner(ctx context.Context, client KMSClient, curve cert.Curve, class
 		return nil, fmt.Errorf("classical key: %w", err)
 	}
 
-	mldsaBytes := mldsaPK.Bytes()
-	publicKey := append(append([]byte{}, mldsaBytes...), classicalBytes...)
-	tr := sha3.SumSHAKE256(mldsaBytes, 64)
+	publicKey := append(append([]byte{}, mk.pk.Bytes()...), classicalBytes...)
 
 	signerLambda := func(tbs []byte) ([]byte, error) {
 		mp := compositeMessage(hc.label, tbs)
 
-		out, err := client.Sign(context.TODO(), &kms.SignInput{
-			KeyId:            aws.String(mldsaARN),
-			Message:          externalMu(tr, hc.label, mp),
-			MessageType:      types.MessageTypeExternalMu,
-			SigningAlgorithm: types.SigningAlgorithmSpecMlDsaShake256,
-		})
+		mldsaSig, err := mk.sign(context.TODO(), mp, hc.label)
 		if err != nil {
-			return nil, fmt.Errorf("ML-DSA sign: %w", err)
-		}
-		mldsaSig := out.Signature
-		// Check the signatures to ensure KMS, and our μ, behaved correctly.
-		if err := mldsa.Verify(mldsaPK, mp, mldsaSig, &mldsa.Options{Context: hc.label}); err != nil {
-			return nil, fmt.Errorf("certkms: ML-DSA signature returned by KMS is invalid: %w", err)
+			return nil, err
 		}
 
 		classicalSig, err := hc.classicalSign(context.TODO(), client, classicalARN, mp)
 		if err != nil {
 			return nil, fmt.Errorf("classical sign: %w", err)
 		}
+		// Check the signature to ensure KMS behaved correctly.
 		if !hc.classicalVerify(classicalPub, mp, classicalSig) {
 			return nil, fmt.Errorf("certkms: classical signature returned by KMS is invalid")
 		}
@@ -205,17 +189,4 @@ func compositeMessage(label string, m []byte) []byte {
 	out = append(out, label...)
 	out = append(out, 0)
 	return append(out, sum[:]...)
-}
-
-// externalMu returns the ML-DSA message representative μ of FIPS 204 Algorithm 2 and 7 for message m and context
-// ctx, given tr = H(pk, 64): H(tr || 0 || len(ctx) || ctx || m, 64).
-func externalMu(tr []byte, ctx string, m []byte) []byte {
-	h := sha3.NewSHAKE256()
-	h.Write(tr)
-	h.Write([]byte{0, byte(len(ctx))})
-	h.Write([]byte(ctx))
-	h.Write(m)
-	mu := make([]byte, 64)
-	h.Read(mu)
-	return mu
 }

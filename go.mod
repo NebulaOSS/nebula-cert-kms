@@ -14,7 +14,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/sts v1.33.17
 	github.com/psanford/kmssigner v0.0.0-20250320171517-c30ff4fd4702
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
-	github.com/slackhq/nebula v1.12.1-0.20261212030152-5ae7a6ca68cd
+	github.com/slackhq/nebula v1.12.1-0.20261217230353-537edb0b5bab
 	github.com/stretchr/testify v1.12.1
 	golang.org/x/crypto v0.59.0
 )
