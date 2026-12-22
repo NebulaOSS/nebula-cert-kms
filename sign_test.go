@@ -170,65 +170,92 @@ func Test_signCert(t *testing.T) {
 	require.EqualError(t, signCert([]string{"-ca-crt", caPath, "-arn", "p256", "-name", "in2", "-networks", "10.1.0.6/24", "-in-pub", pubPath, "-out-crt", filepath.Join(dir, "in2.crt")}, ob, eb), "curve of in-pub does not match ca")
 }
 
+type signCurveTest struct {
+	curve cert.Curve
+	// arn and mldsaArn are the test key names, see kmsTestKeys, to pass with the flag of that name
+	arn      string
+	mldsaArn string
+	// versions is the certificates sign creates by default
+	versions []cert.Version
+}
+
+var signCurveTests = []signCurveTest{
+	{cert.Curve_P256, "p256", "", []cert.Version{cert.Version1, cert.Version2}},
+	{cert.Curve_CURVE25519, "ed25519", "", []cert.Version{cert.Version1, cert.Version2}},
+	{cert.Curve_Ed25519_MLKEM768_MLDSA65, "ed25519", "mldsa65", []cert.Version{cert.Version2}},
+	{cert.Curve_P384_MLKEM1024_MLDSA87, "p384", "mldsa87", []cert.Version{cert.Version2}},
+	{cert.Curve_MLKEM1024_MLDSA87, "", "mldsa87", []cert.Version{cert.Version2}},
+}
+
 func Test_signCurves(t *testing.T) {
 	useFakeKMS(t)
-
-	tests := []struct {
-		curve cert.Curve
-		arns  []string
-		// versions is the certificates sign creates by default
-		versions []cert.Version
-	}{
-		{cert.Curve_P256, []string{"-arn", "p256"}, []cert.Version{cert.Version1, cert.Version2}},
-		{cert.Curve_CURVE25519, []string{"-arn", "ed25519"}, []cert.Version{cert.Version1, cert.Version2}},
-		{cert.Curve_Ed25519_MLKEM768_MLDSA65, []string{"-arn", "ed25519", "-mldsa-arn", "mldsa65"}, []cert.Version{cert.Version2}},
-		{cert.Curve_P384_MLKEM1024_MLDSA87, []string{"-arn", "p384", "-mldsa-arn", "mldsa87"}, []cert.Version{cert.Version2}},
-		{cert.Curve_MLKEM1024_MLDSA87, []string{"-mldsa-arn", "mldsa87"}, []cert.Version{cert.Version2}},
-	}
-	for _, tt := range tests {
+	for _, tt := range signCurveTests {
 		t.Run(tt.curve.String(), func(t *testing.T) {
-			if !slices.Contains(supportedCurves(), tt.curve) {
-				t.Skipf("%s is not supported by this version of nebula", tt.curve)
-			}
-			ob := &bytes.Buffer{}
-			eb := &bytes.Buffer{}
-			dir := t.TempDir()
-			caPath := filepath.Join(dir, "ca.crt")
-			require.NoError(t, ca(append([]string{"-curve", curveName(tt.curve), "-name", "ca", "-out-crt", caPath}, tt.arns...), ob, eb))
-			caCert := readCert(t, caPath)[0]
-
-			crtPath := filepath.Join(dir, "host.crt")
-			keyPath := filepath.Join(dir, "host.key")
-			require.NoError(t, signCert(append([]string{"-ca-crt", caPath, "-name", "host", "-networks", "10.0.0.1/24", "-out-crt", crtPath, "-out-key", keyPath}, tt.arns...), ob, eb))
-			assert.Empty(t, ob.String())
-			assert.Empty(t, eb.String())
-
-			crts := readCert(t, crtPath)
-			require.Len(t, crts, len(tt.versions))
-			rawKey, err := os.ReadFile(keyPath)
-			require.NoError(t, err)
-			priv, _, keyCurve, err := cert.UnmarshalPrivateKeyFromPEM(rawKey)
-			require.NoError(t, err)
-			assert.Equal(t, tt.curve, keyCurve)
-			for i, c := range crts {
-				assert.Equal(t, tt.versions[i], c.Version())
-				assert.Equal(t, tt.curve, c.Curve())
-				require.NoError(t, c.VerifyPrivateKey(tt.curve, priv))
-			}
-			verifyCerts(t, []cert.Certificate{caCert}, crts)
-
-			if isMLDSACurve(tt.curve) {
-				// pure ML-DSA CAs take only the ML-DSA key, and only make v2 certificates
-				assertHelpError(t, signCert([]string{"-ca-crt", caPath, "-arn", "mldsa87", "-name", "host2", "-networks", "10.0.0.2/24"}, ob, eb), "-mldsa-arn is required for curve "+curveName(tt.curve))
-				assertHelpError(t, signCert([]string{"-ca-crt", caPath, "-arn", "p384", "-mldsa-arn", "mldsa87", "-name", "host2", "-networks", "10.0.0.2/24"}, ob, eb), "-arn is not used for curve "+curveName(tt.curve)+", use -mldsa-arn")
-				assertHelpError(t, signCert(append([]string{"-ca-crt", caPath, "-version", "1", "-name", "host2", "-networks", "10.0.0.2/24"}, tt.arns...), ob, eb), "a "+curveName(tt.curve)+" CA is incompatible with version 1 certificates")
-			}
-			if tt.curve.Hybrid() {
-				// hybrid CAs need both keys, and only make v2 certificates
-				assertHelpError(t, signCert([]string{"-ca-crt", caPath, "-arn", tt.arns[1], "-name", "host2", "-networks", "10.0.0.2/24"}, ob, eb), "-mldsa-arn is required for curve "+curveName(tt.curve))
-				assertHelpError(t, signCert(append([]string{"-ca-crt", caPath, "-version", "1", "-name", "host2", "-networks", "10.0.0.2/24"}, tt.arns...), ob, eb), "a "+curveName(tt.curve)+" CA is incompatible with version 1 certificates")
-			}
+			testSignCurve(t, tt, func(name string) string { return name })
 		})
+	}
+}
+
+// Test_signCurvesKMS is Test_signCurves with real KMS keys, for the curves whose keys are set in the environment, see
+// kmsTestKeys. AWS credentials and region come from the environment too, such as AWS_PROFILE and AWS_REGION.
+func Test_signCurvesKMS(t *testing.T) {
+	for _, tt := range signCurveTests {
+		t.Run(tt.curve.String(), func(t *testing.T) {
+			testSignCurve(t, tt, func(name string) string { return realKMSKey(t, name) })
+		})
+	}
+}
+
+// testSignCurve makes a CA and signs a host certificate with it. key returns the ARN of a test key by name.
+func testSignCurve(t *testing.T, tt signCurveTest, key func(name string) string) {
+	if !slices.Contains(supportedCurves(), tt.curve) {
+		t.Skipf("%s is not supported by this version of nebula", tt.curve)
+	}
+	var arns []string
+	if tt.arn != "" {
+		arns = append(arns, "-arn", key(tt.arn))
+	}
+	if tt.mldsaArn != "" {
+		arns = append(arns, "-mldsa-arn", key(tt.mldsaArn))
+	}
+
+	ob := &bytes.Buffer{}
+	eb := &bytes.Buffer{}
+	dir := t.TempDir()
+	caPath := filepath.Join(dir, "ca.crt")
+	require.NoError(t, ca(append([]string{"-curve", curveName(tt.curve), "-name", "ca", "-out-crt", caPath}, arns...), ob, eb))
+	caCert := readCert(t, caPath)[0]
+
+	crtPath := filepath.Join(dir, "host.crt")
+	keyPath := filepath.Join(dir, "host.key")
+	require.NoError(t, signCert(append([]string{"-ca-crt", caPath, "-name", "host", "-networks", "10.0.0.1/24", "-out-crt", crtPath, "-out-key", keyPath}, arns...), ob, eb))
+	assert.Empty(t, ob.String())
+	assert.Empty(t, eb.String())
+
+	crts := readCert(t, crtPath)
+	require.Len(t, crts, len(tt.versions))
+	rawKey, err := os.ReadFile(keyPath)
+	require.NoError(t, err)
+	priv, _, keyCurve, err := cert.UnmarshalPrivateKeyFromPEM(rawKey)
+	require.NoError(t, err)
+	assert.Equal(t, tt.curve, keyCurve)
+	for i, c := range crts {
+		assert.Equal(t, tt.versions[i], c.Version())
+		assert.Equal(t, tt.curve, c.Curve())
+		require.NoError(t, c.VerifyPrivateKey(tt.curve, priv))
+	}
+	verifyCerts(t, []cert.Certificate{caCert}, crts)
+
+	if isMLDSACurve(tt.curve) {
+		// pure ML-DSA CAs take only the ML-DSA key, and only make v2 certificates
+		assertHelpError(t, signCert([]string{"-ca-crt", caPath, "-arn", "mldsa87", "-name", "host2", "-networks", "10.0.0.2/24"}, ob, eb), "-mldsa-arn is required for curve "+curveName(tt.curve))
+		assertHelpError(t, signCert([]string{"-ca-crt", caPath, "-arn", "p384", "-mldsa-arn", "mldsa87", "-name", "host2", "-networks", "10.0.0.2/24"}, ob, eb), "-arn is not used for curve "+curveName(tt.curve)+", use -mldsa-arn")
+		assertHelpError(t, signCert(append([]string{"-ca-crt", caPath, "-version", "1", "-name", "host2", "-networks", "10.0.0.2/24"}, arns...), ob, eb), "a "+curveName(tt.curve)+" CA is incompatible with version 1 certificates")
+	}
+	if tt.curve.Hybrid() {
+		// hybrid CAs need both keys, and only make v2 certificates
+		assertHelpError(t, signCert([]string{"-ca-crt", caPath, "-arn", key(tt.arn), "-name", "host2", "-networks", "10.0.0.2/24"}, ob, eb), "-mldsa-arn is required for curve "+curveName(tt.curve))
+		assertHelpError(t, signCert(append([]string{"-ca-crt", caPath, "-version", "1", "-name", "host2", "-networks", "10.0.0.2/24"}, arns...), ob, eb), "a "+curveName(tt.curve)+" CA is incompatible with version 1 certificates")
 	}
 }
 

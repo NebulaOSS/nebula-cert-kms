@@ -89,3 +89,17 @@ Usage as a Library
 ------------------
 
 A `certkms` package is provided which gives you a way to create a `cert.SignerLambda` that you can pass to `(cert.Certificate).SignWith` to sign certificates using the KMS key. For hybrid curves, use `certkms.HybridSigner` (or `certkms.BasicHybridSigner`), for pure ML-DSA curves `certkms.MLDSASigner`, and for 25519 `certkms.Ed25519Signer`; all return a `CASigner`, which also provides the CA public key as Nebula encodes it.
+
+Testing
+-------
+
+`go test ./...` uses an in-memory fake KMS. To also test against AWS KMS, set the ARNs of test keys. Curves whose keys are not set are skipped. The tests sign with these keys, so do not use the keys of a real CA. Example:
+
+    AWS_PROFILE=my-profile \
+    AWS_REGION=us-east-1 \
+    NEBULA_TEST_KMS_P256_ARN='arn:aws:kms:{... ECC_NIST_P256 key ...}' \
+    NEBULA_TEST_KMS_ED25519_ARN='arn:aws:kms:{... ECC_NIST_EDWARDS25519 key ...}' \
+    NEBULA_TEST_KMS_P384_ARN='arn:aws:kms:{... ECC_NIST_P384 key ...}' \
+    NEBULA_TEST_KMS_MLDSA65_ARN='arn:aws:kms:{... ML_DSA_65 key ...}' \
+    NEBULA_TEST_KMS_MLDSA87_ARN='arn:aws:kms:{... ML_DSA_87 key ...}' \
+    go test -count=1 -v -run Test_signCurvesKMS .
